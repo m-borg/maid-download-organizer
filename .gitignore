@@ -1,0 +1,18 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+# macOS custom folder icon (Icon\r)
+Icon?
+
+# Chrome extension packaging / signing
+*.crx
+*.pem
+*.zip
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
