@@ -3,9 +3,18 @@
 // Set to true to enable verbose console logging during development.
 const DEBUG = false;
 
-// Single source of truth for reserved storage keys (file-type filter flags).
-// Any key NOT in this set is treated as a URL → folder rule.
+// Reserved storage keys: file-type filter flags + local-only internal settings.
+// Any key NOT in RESERVED_KEYS is treated as a URL → folder rule.
 const FILE_TYPE_KEYS = new Set(['torrents', 'images', 'videos', 'music', 'docs', 'arch']);
+const SYNC_ENABLED_KEY = '_maid_sync_enabled';
+const SYNC_LAST_REV_KEY = '_maid_sync_last_rev';
+const TIMESTAMPS_KEY = '_maid_timestamps';
+const INTERNAL_KEYS = new Set([SYNC_ENABLED_KEY, SYNC_LAST_REV_KEY, TIMESTAMPS_KEY]);
+const RESERVED_KEYS = new Set([...FILE_TYPE_KEYS, ...INTERNAL_KEYS]);
+
+// Sync storage key prefix (chunked format avoids chrome.storage.sync 512-item limit)
+const SYNC_META_KEY = 'maid_sync_meta';
+const SYNC_CHUNK_PREFIX = 'maid_sync_';
 
 // File-type extension matchers (checked only when no URL rule matched)
 const FILE_TYPE_RULES = [
@@ -59,6 +68,126 @@ function sanitizeFolderPath(rawFolder) {
     )
     .filter(segment => segment.length > 0 && segment !== '.' && segment !== '..')
     .join('/');
+}
+
+/**
+ * Unpack chunked Maid settings from chrome.storage.sync snapshot.
+ * Returns { rev, data } or null if no valid synced payload exists.
+ */
+function unpackSyncedData(syncStorage) {
+  const meta = syncStorage && syncStorage[SYNC_META_KEY];
+  if (!meta || typeof meta !== 'object' || typeof meta.chunks !== 'number' || meta.chunks < 1) {
+    return null;
+  }
+
+  let json = '';
+  for (let i = 0; i < meta.chunks; i++) {
+    const part = syncStorage[SYNC_CHUNK_PREFIX + i];
+    if (typeof part !== 'string') return null;
+    json += part;
+  }
+
+  try {
+    const parsed = JSON.parse(json);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+
+    const clean = {};
+    let timestamps = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (key === TIMESTAMPS_KEY) {
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          for (const [tsKey, tsVal] of Object.entries(value)) {
+            if (typeof tsKey === 'string' && typeof tsVal === 'number' && Number.isFinite(tsVal)) {
+              timestamps[tsKey] = tsVal;
+            }
+          }
+        }
+        continue;
+      }
+      if (INTERNAL_KEYS.has(key)) continue;
+      if (FILE_TYPE_KEYS.has(key)) {
+        if (typeof value === 'boolean') clean[key] = value;
+      } else if (typeof key === 'string' && typeof value === 'string' && key.trim() !== '') {
+        const cleanFolder = sanitizeFolderPath(value);
+        if (cleanFolder) clean[key.trim()] = cleanFolder;
+      }
+    }
+
+    // Keep only timestamps matching active synced URL rules
+    const prunedTimestamps = {};
+    for (const key of Object.keys(clean)) {
+      if (!FILE_TYPE_KEYS.has(key) && typeof timestamps[key] === 'number') {
+        prunedTimestamps[key] = timestamps[key];
+      }
+    }
+
+    return { rev: typeof meta.rev === 'string' ? meta.rev : '', data: clean, timestamps: prunedTimestamps };
+  } catch (err) {
+    if (DEBUG) console.error('MAID failed to parse synced data:', err);
+    return null;
+  }
+}
+
+/**
+ * Pull remote chrome.storage.sync updates into chrome.storage.local when
+ * this browser has sync enabled (works even when the Options page is closed).
+ */
+function pullSyncedChangesIfEnabled() {
+  chrome.storage.local.get(null, (localStorageData) => {
+    if (chrome.runtime.lastError || !localStorageData) return;
+    if (localStorageData[SYNC_ENABLED_KEY] !== true) return;
+
+    chrome.storage.sync.get(null, (syncData) => {
+      if (chrome.runtime.lastError || !syncData) return;
+      const unpacked = unpackSyncedData(syncData);
+      if (!unpacked) return;
+
+      // Ignore our own revision echo
+      if (unpacked.rev && unpacked.rev === localStorageData[SYNC_LAST_REV_KEY]) {
+        return;
+      }
+
+      // Compute keys to remove (old local URL rules / file-type flags not in remote)
+      const keysToRemove = Object.keys(localStorageData).filter(
+        key => !INTERNAL_KEYS.has(key) && !(key in unpacked.data)
+      );
+
+      const updates = {
+        ...unpacked.data,
+        [TIMESTAMPS_KEY]: unpacked.timestamps,
+        [SYNC_ENABLED_KEY]: true,
+        [SYNC_LAST_REV_KEY]: unpacked.rev
+      };
+
+      const applyUpdates = () => {
+        chrome.storage.local.set(updates, () => {
+          if (DEBUG && !chrome.runtime.lastError) {
+            console.log('MAID applied synced rules, rev:', unpacked.rev);
+          }
+        });
+      };
+
+      if (keysToRemove.length > 0) {
+        chrome.storage.local.remove(keysToRemove, applyUpdates);
+      } else {
+        applyUpdates();
+      }
+    });
+  });
+}
+
+// Listen for incoming sync updates from other browsers/devices
+chrome.storage.onChanged.addListener((changes, namespace) => {
+  if (namespace === 'sync' && (changes[SYNC_META_KEY] || Object.keys(changes).some(k => k.startsWith(SYNC_CHUNK_PREFIX)))) {
+    pullSyncedChangesIfEnabled();
+  }
+});
+
+// Also reconcile on browser startup if sync is enabled on this browser
+if (chrome.runtime.onStartup) {
+  chrome.runtime.onStartup.addListener(() => {
+    pullSyncedChangesIfEnabled();
+  });
 }
 
 // Open or focus options page using the dedicated API (no "tabs" permission needed)
@@ -124,7 +253,7 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
         // Sort longest (most specific) patterns first, with alphabetical tie-breaker,
         // so specific paths like "github.com/org/repo" win over "github.com".
         const urlRuleKeys = Object.keys(storage)
-          .filter(key => !FILE_TYPE_KEYS.has(key) && typeof storage[key] === 'string' && key.trim() !== '')
+          .filter(key => !RESERVED_KEYS.has(key) && typeof storage[key] === 'string' && key.trim() !== '')
           .sort((a, b) => b.length - a.length || a.localeCompare(b));
 
         let targetFolder = '';
@@ -155,7 +284,6 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
         }
 
         if (!targetFolder) {
-          // Leave download untouched when no rule matches
           suggest();
           return;
         }

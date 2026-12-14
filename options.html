@@ -9,6 +9,8 @@
 </head>
 
 <body>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
     <!-- Confirmation Modal -->
     <div id="confirm-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
         <div class="modal-overlay"></div>
@@ -106,10 +108,10 @@
                         <button type="button" id="toggle-url-info" class="btn-info" title="Show help"
                             aria-label="Show help" aria-expanded="false">
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                                stroke-width="2">
+                                stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                 <circle cx="12" cy="12" r="10"></circle>
                                 <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path>
-                                <circle cx="12" cy="17" r="0.5" fill="currentColor"></circle>
+                                <path d="M12 17h.01"></path>
                             </svg>
                         </button>
                     </div>
@@ -415,6 +417,38 @@
                     <div class="advanced-settings-grid">
                         <div class="setting-item">
                             <div class="setting-header">
+                                <label for="browser-sync-toggle">
+                                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                                        stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                        <polyline points="23 4 23 10 17 10"></polyline>
+                                        <polyline points="1 20 1 14 7 14"></polyline>
+                                        <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+                                    </svg>
+                                    Sync Across Browsers
+                                </label>
+                                <div class="setting-header-right">
+                                    <span class="setting-value" id="sync-status-value">Off</span>
+                                    <label class="toggle-switch">
+                                        <input type="checkbox" id="browser-sync-toggle" aria-label="Sync across browsers">
+                                        <span class="toggle-slider"></span>
+                                    </label>
+                                </div>
+                            </div>
+                            <p class="setting-description">Sync your URL rules and file type filters across devices
+                                signed into the same Chrome profile</p>
+                            <p class="setting-note" id="sync-status-note">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                                    stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+                                    style="flex-shrink:0;">
+                                    <circle cx="12" cy="12" r="10"></circle>
+                                    <line x1="12" y1="8" x2="12" y2="12"></line>
+                                    <line x1="12" y1="16" x2="12.01" y2="16"></line>
+                                </svg>
+                                Disabled by default — enable on each browser you want to keep in sync
+                            </p>
+                        </div>
+                        <div class="setting-item">
+                            <div class="setting-header">
                                 <label for="min-download-threshold">
                                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                                         stroke-width="2">
@@ -424,12 +458,12 @@
                                     </svg>
                                     URL Suggestion Threshold
                                 </label>
-                                <span class="setting-value" id="threshold-value">10</span>
+                                <span class="setting-value" id="threshold-value">2</span>
                             </div>
                             <p class="setting-description">Minimum number of downloads from a URL to show it in
                                 suggestions</p>
                             <div class="setting-control">
-                                <input type="range" id="min-download-threshold" min="1" max="50" value="10" step="1">
+                                <input type="range" id="min-download-threshold" min="1" max="50" value="2" step="1">
                                 <div class="range-labels"><span>1</span><span>50</span></div>
                             </div>
                         </div>
@@ -473,6 +507,19 @@
             </section>
 
         </main>
+
+        <footer class="footer">
+            <div class="footer-content">
+                <div class="footer-links">
+                    <a href="https://github.com/m-borg/maid-download-organizer" target="_blank"
+                        rel="noopener noreferrer">GitHub</a>
+                    <a href="https://github.com/m-borg/maid-download-organizer/blob/main/URL_FILTERING_GUIDE.md"
+                        target="_blank" rel="noopener noreferrer">Filtering Guide</a>
+                    <a href="https://chromewebstore.google.com/detail/maid-download-organizer/clfnnnmpblkmfnohadniabcmgimpflcb"
+                        target="_blank" rel="noopener noreferrer">Chrome Web Store</a>
+                </div>
+            </div>
+        </footer>
     </div>
 
     <!-- Templates -->

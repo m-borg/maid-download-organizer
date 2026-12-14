@@ -4,8 +4,20 @@
 const INITIAL_THEME = localStorage.getItem('theme') === 'light' ? 'light' : 'dark';
 document.documentElement.setAttribute('data-theme', INITIAL_THEME);
 
-// Reserved storage keys (file-type filter flags). Any key NOT in this set is a URL → folder rule.
+// Reserved storage keys: file-type filter flags + local/synced internal settings.
+// Any key NOT in RESERVED_KEYS is a URL → folder rule.
 const FILE_TYPE_KEYS = new Set(['torrents', 'images', 'videos', 'music', 'docs', 'arch']);
+const SYNC_ENABLED_KEY = '_maid_sync_enabled';
+const SYNC_LAST_REV_KEY = '_maid_sync_last_rev';
+const TIMESTAMPS_KEY = '_maid_timestamps';
+const INTERNAL_KEYS = new Set([SYNC_ENABLED_KEY, SYNC_LAST_REV_KEY, TIMESTAMPS_KEY]);
+const RESERVED_KEYS = new Set([...FILE_TYPE_KEYS, ...INTERNAL_KEYS]);
+
+// Chrome sync chunked storage constants (avoids 512-item and 8KB-per-item limits)
+const SYNC_META_KEY = 'maid_sync_meta';
+const SYNC_CHUNK_PREFIX = 'maid_sync_';
+const SYNC_CHUNK_BYTE_LIMIT = 6500;
+const SYNC_TOTAL_BYTE_LIMIT = 98000;
 
 const VALID_SORTS = new Set([
     'date-added',
@@ -39,12 +51,16 @@ let _lastFolderDropdownSignature = null;
 // pagination, and autocomplete run synchronously in <0.2ms with zero IPC lag.
 let storageCache = {};
 let _pendingLocalWrites = 0;
+let _syncPushTimer = null;
 
-// Advanced settings
+// Active toast timer handle (used only for errors and delete Undo)
+let _toastTimeout = null;
+
+// Advanced settings (default URL suggestion threshold is 2)
 const rawThreshold = parseInt(localStorage.getItem('minDownloadThreshold'), 10);
 let minDownloadThreshold = (!Number.isNaN(rawThreshold) && rawThreshold >= 1 && rawThreshold <= 50)
     ? rawThreshold
-    : 10;
+    : 2;
 
 const savedTimeframe = localStorage.getItem('historyTimeframe');
 let historyTimeframe = VALID_TIMEFRAMES.has(savedTimeframe) ? savedTimeframe : '6';
@@ -57,22 +73,415 @@ const URL_SUGGESTIONS_CACHE_TTL = 60000;
 const MAX_URL_SUGGESTIONS_RENDERED = 30;
 const _faviconUrlCache = new Map();
 
-// Built-in CSP-safe SVG fallback icon for non-domain patterns or offline favicons
+// Built-in CSP-safe SVG fallback icon for non-domain patterns or unavailable favicons
 const FALLBACK_FAVICON =
     "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%236b727f' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cline x1='2' y1='12' x2='22' y2='12'/%3E%3Cpath d='M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z'/%3E%3C/svg%3E";
 
-function persistSet(updates) {
+/**
+ * Show a toast popup (reserved strictly for errors and destructive-action Undo).
+ */
+function showToast(message, type = 'error', options = {}) {
+    const toast = document.getElementById('toast');
+    if (!toast) return;
+
+    if (_toastTimeout) {
+        clearTimeout(_toastTimeout);
+        _toastTimeout = null;
+    }
+
+    toast.textContent = '';
+
+    const msgSpan = document.createElement('span');
+    msgSpan.className = 'toast-message';
+    msgSpan.textContent = message;
+    toast.appendChild(msgSpan);
+
+    if (options.actionText && typeof options.onAction === 'function') {
+        const actionBtn = document.createElement('button');
+        actionBtn.type = 'button';
+        actionBtn.className = 'toast-action';
+        actionBtn.textContent = options.actionText;
+        actionBtn.addEventListener('click', () => {
+            hideToast();
+            options.onAction();
+        });
+        toast.appendChild(actionBtn);
+    }
+
+    toast.className = `toast ${type} show`;
+
+    const duration = options.duration || (options.actionText ? 6000 : 3500);
+    _toastTimeout = setTimeout(() => {
+        hideToast();
+    }, duration);
+}
+
+function hideToast() {
+    const toast = document.getElementById('toast');
+    if (_toastTimeout) {
+        clearTimeout(_toastTimeout);
+        _toastTimeout = null;
+    }
+    if (toast) toast.classList.remove('show');
+}
+
+function persistSet(updates, syncAfter = true) {
     _pendingLocalWrites++;
     chrome.storage.local.set(updates, () => {
         setTimeout(() => { _pendingLocalWrites = Math.max(0, _pendingLocalWrites - 1); }, 30);
     });
+    if (syncAfter) scheduleSyncPush();
 }
 
-function persistRemove(keys) {
+function persistRemove(keys, syncAfter = true) {
     _pendingLocalWrites++;
     chrome.storage.local.remove(keys, () => {
         setTimeout(() => { _pendingLocalWrites = Math.max(0, _pendingLocalWrites - 1); }, 30);
     });
+    if (syncAfter) scheduleSyncPush();
+}
+
+function getCleanTimestamps(sourceCache, sourceTimestamps) {
+    const pruned = {};
+    for (const key in sourceCache) {
+        if (!RESERVED_KEYS.has(key) && typeof sourceCache[key] === 'string') {
+            const ts = sourceTimestamps[key];
+            if (typeof ts === 'number' && Number.isFinite(ts)) {
+                pruned[key] = ts;
+            }
+        }
+    }
+    return pruned;
+}
+
+/**
+ * Load rule timestamps from chrome.storage.local (_maid_timestamps), migrating
+ * any legacy localStorage timestamps seamlessly on first run.
+ */
+function hydrateTimestampsFromStorage() {
+    const storedMap = storageCache[TIMESTAMPS_KEY];
+    const next = {};
+
+    // Migrate legacy localStorage timestamps if present
+    let migratedFromLegacy = false;
+    const legacyRaw = localStorage.getItem('filterTimestamps');
+    if (legacyRaw) {
+        try {
+            const parsedLegacy = JSON.parse(legacyRaw);
+            if (parsedLegacy && typeof parsedLegacy === 'object' && !Array.isArray(parsedLegacy)) {
+                for (const [k, v] of Object.entries(parsedLegacy)) {
+                    if (typeof v === 'number' && Number.isFinite(v)) {
+                        next[k] = v;
+                        migratedFromLegacy = true;
+                    }
+                }
+            }
+        } catch (_) { /* ignore corrupt legacy value */ }
+    }
+
+    // Stored chrome.storage.local timestamps take precedence over legacy localStorage
+    if (storedMap && typeof storedMap === 'object' && !Array.isArray(storedMap)) {
+        for (const [k, v] of Object.entries(storedMap)) {
+            if (typeof v === 'number' && Number.isFinite(v)) {
+                next[k] = v;
+            }
+        }
+    }
+
+    filterTimestamps = getCleanTimestamps(storageCache, next);
+    storageCache[TIMESTAMPS_KEY] = filterTimestamps;
+
+    if (migratedFromLegacy) {
+        localStorage.removeItem('filterTimestamps');
+        persistSet({ [TIMESTAMPS_KEY]: filterTimestamps }, false);
+    }
+}
+
+/**
+ * Return a clean settings object (URL rules + file-type toggles, excluding internal keys).
+ */
+function getSyncableSettings(source) {
+    const clean = {};
+    for (const key in source) {
+        if (INTERNAL_KEYS.has(key)) continue;
+        if (FILE_TYPE_KEYS.has(key)) {
+            if (typeof source[key] === 'boolean') {
+                clean[key] = source[key];
+            } else if (source[key] === 'true' || source[key] === 'false') {
+                clean[key] = source[key] === 'true';
+            }
+        } else if (typeof source[key] === 'string' && key.trim() !== '') {
+            const folder = sanitizeFolderPath(source[key]);
+            if (folder) clean[key] = folder;
+        }
+    }
+    return clean;
+}
+
+/**
+ * Split JSON string into UTF-8 byte-safe chunks that fit inside chrome.storage.sync item limits.
+ * Includes _maid_timestamps so "Newest first" / "Oldest first" sort order syncs across browsers.
+ */
+function packSyncPayload(cleanData, rev, timestamps = null) {
+    const payloadObj = { ...cleanData };
+    if (timestamps && typeof timestamps === 'object') {
+        const pruned = getCleanTimestamps(cleanData, timestamps);
+        if (Object.keys(pruned).length > 0) {
+            payloadObj[TIMESTAMPS_KEY] = pruned;
+        }
+    }
+
+    const json = JSON.stringify(payloadObj);
+    const encoder = new TextEncoder();
+    const totalBytes = encoder.encode(json).length;
+
+    if (totalBytes > SYNC_TOTAL_BYTE_LIMIT) {
+        return { error: 'quota', payload: null, chunkCount: 0 };
+    }
+
+    const chunks = [];
+    if (totalBytes === json.length) {
+        for (let i = 0; i < json.length; i += SYNC_CHUNK_BYTE_LIMIT) {
+            chunks.push(json.slice(i, i + SYNC_CHUNK_BYTE_LIMIT));
+        }
+    } else {
+        let current = '';
+        let currentBytes = 0;
+        for (const ch of json) {
+            const chBytes = encoder.encode(ch).length;
+            if (currentBytes + chBytes > SYNC_CHUNK_BYTE_LIMIT && current.length > 0) {
+                chunks.push(current);
+                current = ch;
+                currentBytes = chBytes;
+            } else {
+                current += ch;
+                currentBytes += chBytes;
+            }
+        }
+        if (current.length > 0) chunks.push(current);
+    }
+
+    if (chunks.length === 0) chunks.push('{}');
+
+    const payload = {
+        [SYNC_META_KEY]: { v: 1, rev, chunks: chunks.length }
+    };
+    for (let i = 0; i < chunks.length; i++) {
+        payload[SYNC_CHUNK_PREFIX + i] = chunks[i];
+    }
+
+    return { error: null, payload, chunkCount: chunks.length };
+}
+
+function unpackSyncedData(syncStorage) {
+    const meta = syncStorage && syncStorage[SYNC_META_KEY];
+    if (!meta || typeof meta !== 'object' || typeof meta.chunks !== 'number' || meta.chunks < 1) {
+        return null;
+    }
+
+    let json = '';
+    for (let i = 0; i < meta.chunks; i++) {
+        const part = syncStorage[SYNC_CHUNK_PREFIX + i];
+        if (typeof part !== 'string') return null;
+        json += part;
+    }
+
+    try {
+        const parsed = JSON.parse(json);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+
+        const data = getSyncableSettings(parsed);
+        const rawTs = parsed[TIMESTAMPS_KEY];
+        const timestamps = (rawTs && typeof rawTs === 'object' && !Array.isArray(rawTs))
+            ? getCleanTimestamps(data, rawTs)
+            : {};
+
+        return {
+            rev: typeof meta.rev === 'string' ? meta.rev : '',
+            data,
+            timestamps
+        };
+    } catch (_) {
+        return null;
+    }
+}
+
+function updateSyncStatusUI(state) {
+    const toggle = document.getElementById('browser-sync-toggle');
+    const statusValue = document.getElementById('sync-status-value');
+    if (!toggle || !statusValue) return;
+
+    const enabled = storageCache[SYNC_ENABLED_KEY] === true;
+    toggle.checked = enabled;
+    statusValue.classList.remove('sync-error');
+
+    if (state === 'quota') {
+        statusValue.textContent = 'Limit exceeded';
+        statusValue.classList.add('sync-error');
+    } else if (state === 'error') {
+        statusValue.textContent = 'Sync error';
+        statusValue.classList.add('sync-error');
+    } else {
+        statusValue.textContent = enabled ? 'On' : 'Off';
+    }
+}
+
+function pushCurrentStateToSync() {
+    if (storageCache[SYNC_ENABLED_KEY] !== true) return;
+    if (!chrome.storage || !chrome.storage.sync) return;
+
+    const cleanData = getSyncableSettings(storageCache);
+    const cleanTs = getCleanTimestamps(cleanData, filterTimestamps);
+    const rev = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const packed = packSyncPayload(cleanData, rev, cleanTs);
+
+    if (packed.error === 'quota') {
+        updateSyncStatusUI('quota');
+        showToast('Browser sync limit exceeded (100 KB max)', 'error');
+        return;
+    }
+
+    // Record rev locally BEFORE pushing to sync so bg.js ignores our own echo
+    storageCache[SYNC_LAST_REV_KEY] = rev;
+    persistSet({ [SYNC_LAST_REV_KEY]: rev }, false);
+
+    chrome.storage.sync.get(SYNC_META_KEY, (existingSync) => {
+        const prevChunks = existingSync && existingSync[SYNC_META_KEY] && typeof existingSync[SYNC_META_KEY].chunks === 'number'
+            ? existingSync[SYNC_META_KEY].chunks
+            : 0;
+
+        chrome.storage.sync.set(packed.payload, () => {
+            if (chrome.runtime.lastError) {
+                const msg = chrome.runtime.lastError.message || '';
+                const isQuota = /quota/i.test(msg);
+                updateSyncStatusUI(isQuota ? 'quota' : 'error');
+                showToast(isQuota ? 'Browser sync limit exceeded (100 KB max)' : 'Failed to sync settings', 'error');
+                return;
+            }
+
+            updateSyncStatusUI('ok');
+
+            if (prevChunks > packed.chunkCount) {
+                const staleKeys = [];
+                for (let i = packed.chunkCount; i < prevChunks; i++) {
+                    staleKeys.push(SYNC_CHUNK_PREFIX + i);
+                }
+                chrome.storage.sync.remove(staleKeys);
+            }
+        });
+    });
+}
+
+function scheduleSyncPush() {
+    if (storageCache[SYNC_ENABLED_KEY] !== true) return;
+    if (_syncPushTimer) clearTimeout(_syncPushTimer);
+    _syncPushTimer = setTimeout(() => {
+        _syncPushTimer = null;
+        pushCurrentStateToSync();
+    }, 250);
+}
+
+/**
+ * Enable browser sync with a non-destructive merge between remote synced data and local rules.
+ */
+function enableBrowserSync() {
+    storageCache[SYNC_ENABLED_KEY] = true;
+    updateSyncStatusUI('ok');
+
+    chrome.storage.sync.get(null, (syncData) => {
+        if (chrome.runtime.lastError) {
+            updateSyncStatusUI('error');
+            persistSet({ [SYNC_ENABLED_KEY]: true }, false);
+            return;
+        }
+
+        const unpacked = unpackSyncedData(syncData);
+        const localClean = getSyncableSettings(storageCache);
+
+        if (unpacked) {
+            const merged = {};
+            const mergedTimestamps = {};
+            const seenLower = new Set();
+
+            // 1. Remote URL rules & timestamps
+            for (const [key, val] of Object.entries(unpacked.data)) {
+                if (!FILE_TYPE_KEYS.has(key)) {
+                    merged[key] = val;
+                    if (typeof unpacked.timestamps[key] === 'number') {
+                        mergedTimestamps[key] = unpacked.timestamps[key];
+                    }
+                    seenLower.add(key.toLowerCase());
+                }
+            }
+
+            // 2. Local URL rules & timestamps (non-destructive merge)
+            for (const [key, val] of Object.entries(localClean)) {
+                if (!FILE_TYPE_KEYS.has(key)) {
+                    const lower = key.toLowerCase();
+                    if (seenLower.has(lower)) {
+                        for (const existingKey of Object.keys(merged)) {
+                            if (!FILE_TYPE_KEYS.has(existingKey) && existingKey.toLowerCase() === lower) {
+                                delete merged[existingKey];
+                                delete mergedTimestamps[existingKey];
+                                break;
+                            }
+                        }
+                    }
+                    merged[key] = val;
+                    if (typeof filterTimestamps[key] === 'number') {
+                        mergedTimestamps[key] = filterTimestamps[key];
+                    }
+                    seenLower.add(lower);
+                }
+            }
+
+            // 3. File-type toggles: keep explicit local setting, otherwise adopt remote
+            for (const key of FILE_TYPE_KEYS) {
+                if (typeof localClean[key] === 'boolean') {
+                    merged[key] = localClean[key];
+                } else if (typeof unpacked.data[key] === 'boolean') {
+                    merged[key] = unpacked.data[key];
+                }
+            }
+
+            filterTimestamps = getCleanTimestamps(merged, mergedTimestamps);
+
+            const newLocalCache = {
+                ...merged,
+                [TIMESTAMPS_KEY]: filterTimestamps,
+                [SYNC_ENABLED_KEY]: true,
+                [SYNC_LAST_REV_KEY]: unpacked.rev
+            };
+
+            const keysToRemove = Object.keys(storageCache).filter(
+                k => !INTERNAL_KEYS.has(k) && !(k in merged)
+            );
+
+            storageCache = newLocalCache;
+            renderFilters();
+            updateFileTypeToggles();
+            updateSyncStatusUI('ok');
+
+            if (keysToRemove.length > 0) {
+                persistRemove(keysToRemove, false);
+            }
+            persistSet(newLocalCache, false);
+            pushCurrentStateToSync();
+        } else {
+            persistSet({ [SYNC_ENABLED_KEY]: true, [TIMESTAMPS_KEY]: filterTimestamps }, false);
+            pushCurrentStateToSync();
+        }
+    });
+}
+
+function disableBrowserSync() {
+    if (_syncPushTimer) {
+        clearTimeout(_syncPushTimer);
+        _syncPushTimer = null;
+    }
+    storageCache[SYNC_ENABLED_KEY] = false;
+    updateSyncStatusUI('ok');
+    persistSet({ [SYNC_ENABLED_KEY]: false }, false);
 }
 
 /**
@@ -96,34 +505,44 @@ function sanitizeFolderPath(rawFolder) {
 
 function validateFolderInput(rawFolder) {
     if (typeof rawFolder !== 'string' || !rawFolder.trim()) {
-        return { ok: false, folder: '' };
+        return { ok: false, folder: '', error: 'Enter a folder name.' };
     }
     if (/[<>:"|?*\x00-\x1f]/.test(rawFolder)) {
-        return { ok: false, folder: '' };
+        return { ok: false, folder: '', error: 'Folder name cannot contain < > : " | ? *' };
     }
     const rawSegments = rawFolder.replace(/\\/g, '/').split('/');
     if (rawSegments.some(s => s.trim() === '..' || s.trim() === '.')) {
-        return { ok: false, folder: '' };
+        return { ok: false, folder: '', error: 'Folder path cannot contain "." or "..".' };
     }
     const clean = sanitizeFolderPath(rawFolder);
-    if (!clean || clean.length > 250) {
-        return { ok: false, folder: '' };
+    if (!clean) {
+        return { ok: false, folder: '', error: 'Enter a valid folder name.' };
     }
-    return { ok: true, folder: clean };
+    if (clean.length > 250) {
+        return { ok: false, folder: '', error: 'Folder path must be 250 characters or fewer.' };
+    }
+    return { ok: true, folder: clean, error: '' };
 }
 
 function validateUrlInput(rawUrl) {
     if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
-        return { ok: false, url: '' };
+        return { ok: false, url: '', error: 'Enter a website URL or path pattern.' };
     }
     const trimmed = rawUrl.trim();
-    if (/\s/.test(trimmed) || trimmed.length > 1000) {
-        return { ok: false, url: '' };
+    if (/\s/.test(trimmed)) {
+        return { ok: false, url: '', error: 'URL pattern cannot contain spaces.' };
     }
-    if (FILE_TYPE_KEYS.has(trimmed.toLowerCase())) {
-        return { ok: false, url: '' };
+    if (trimmed.length > 1000) {
+        return { ok: false, url: '', error: 'URL pattern must be 1000 characters or fewer.' };
     }
-    return { ok: true, url: trimmed };
+    if (RESERVED_KEYS.has(trimmed.toLowerCase()) || RESERVED_KEYS.has(trimmed)) {
+        return {
+            ok: false,
+            url: '',
+            error: `"${trimmed}" is a reserved keyword — try "${trimmed}." or "/${trimmed}".`
+        };
+    }
+    return { ok: true, url: trimmed, error: '' };
 }
 
 function flashInvalidInput(inputElem) {
@@ -177,6 +596,10 @@ function extractValidDomain(urlString) {
     return labels.join('.');
 }
 
+/**
+ * Resolve domain favicon URL (uses Google's favicon service for valid domains,
+ * and falls back to the built-in SVG globe for path-only patterns or offline mode).
+ */
 function getResolvedFaviconSrc(urlString) {
     let cached = _faviconUrlCache.get(urlString);
     if (cached !== undefined) return cached;
@@ -185,6 +608,7 @@ function getResolvedFaviconSrc(urlString) {
     cached = domain
         ? `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=32`
         : FALLBACK_FAVICON;
+
     _faviconUrlCache.set(urlString, cached);
     return cached;
 }
@@ -205,23 +629,6 @@ function applyFavicon(imgElem, urlString) {
         );
     }
     imgElem.src = src;
-}
-
-function loadTimestamps() {
-    const stored = localStorage.getItem('filterTimestamps');
-    if (!stored) return;
-    try {
-        const parsed = JSON.parse(stored);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            filterTimestamps = parsed;
-        }
-    } catch (_) {
-        filterTimestamps = {};
-    }
-}
-
-function saveTimestamps() {
-    localStorage.setItem('filterTimestamps', JSON.stringify(filterTimestamps));
 }
 
 function showConfirmModal(filterCount, onConfirm) {
@@ -268,7 +675,7 @@ function showConfirmModal(filterCount, onConfirm) {
 function getExistingFoldersSync() {
     const folderCounts = {};
     for (const key in storageCache) {
-        if (!FILE_TYPE_KEYS.has(key) && typeof storageCache[key] === 'string') {
+        if (!RESERVED_KEYS.has(key) && typeof storageCache[key] === 'string') {
             const folder = storageCache[key];
             folderCounts[folder] = (folderCounts[folder] || 0) + 1;
         }
@@ -283,6 +690,7 @@ function renameFolder(oldName, rawNewName) {
     const inputElem = document.getElementById('new-folder-name');
 
     if (!validation.ok) {
+        showToast(validation.error, 'error');
         flashInvalidInput(inputElem);
         return false;
     }
@@ -294,14 +702,17 @@ function renameFolder(oldName, rawNewName) {
     let count = 0;
 
     for (const key in storageCache) {
-        if (!FILE_TYPE_KEYS.has(key) && storageCache[key] === oldName) {
+        if (!RESERVED_KEYS.has(key) && storageCache[key] === oldName) {
             storageCache[key] = cleanNewName;
             updates[key] = cleanNewName;
             count++;
         }
     }
 
-    if (count === 0) return false;
+    if (count === 0) {
+        showToast('No rules found in this folder.', 'error');
+        return false;
+    }
 
     selectedFolder = cleanNewName;
     renderFilters();
@@ -453,7 +864,7 @@ function renderURLSuggestionsList(urls, inputValue) {
 
     const existingURLs = [];
     for (const key in storageCache) {
-        if (!FILE_TYPE_KEYS.has(key)) {
+        if (!RESERVED_KEYS.has(key)) {
             existingURLs.push(key.toLowerCase());
         }
     }
@@ -486,7 +897,8 @@ function renderURLSuggestionsList(urls, inputValue) {
         item.setAttribute('data-url', u.url);
         applyFavicon(clone.querySelector('.suggestion-favicon'), u.url);
         clone.querySelector('.suggestion-url-text').textContent = u.url;
-        clone.querySelector('.url-suggestion-count').textContent = `${u.count} downloads`;
+        clone.querySelector('.url-suggestion-count').textContent =
+            `${u.count} download${u.count === 1 ? '' : 's'}`;
         fragment.appendChild(clone);
     });
 
@@ -563,12 +975,14 @@ function addFilter() {
 
     const urlValidation = validateUrlInput(urlInput.value);
     if (!urlValidation.ok) {
+        showToast(urlValidation.error, 'error');
         flashInvalidInput(urlInput);
         return;
     }
 
     const folderValidation = validateFolderInput(folderInput.value);
     if (!folderValidation.ok) {
+        showToast(folderValidation.error, 'error');
         flashInvalidInput(folderInput);
         return;
     }
@@ -577,16 +991,19 @@ function addFilter() {
     const folder = folderValidation.folder;
 
     const duplicateKey = Object.keys(storageCache).find(
-        k => !FILE_TYPE_KEYS.has(k) && k.toLowerCase() === url.toLowerCase()
+        k => !RESERVED_KEYS.has(k) && k.toLowerCase() === url.toLowerCase()
     );
     if (duplicateKey !== undefined) {
+        showToast(`A rule for "${duplicateKey}" already exists.`, 'error');
         flashInvalidInput(urlInput);
         return;
     }
 
+    hideToast();
+
     storageCache[url] = folder;
     filterTimestamps[url] = Date.now();
-    saveTimestamps();
+    storageCache[TIMESTAMPS_KEY] = filterTimestamps;
 
     urlInput.value = '';
     folderInput.value = '';
@@ -595,16 +1012,33 @@ function addFilter() {
     currentPage = 1;
 
     renderFilters();
-    persistSet({ [url]: folder });
+    persistSet({ [url]: folder, [TIMESTAMPS_KEY]: filterTimestamps });
 }
 
 function deleteFilter(key) {
+    const previousFolder = storageCache[key];
+    const previousTimestamp = filterTimestamps[key];
+
     delete storageCache[key];
     delete filterTimestamps[key];
-    saveTimestamps();
+    storageCache[TIMESTAMPS_KEY] = filterTimestamps;
 
     renderFilters();
-    persistRemove(key);
+    persistRemove(key, false);
+    persistSet({ [TIMESTAMPS_KEY]: filterTimestamps });
+
+    if (typeof previousFolder === 'string') {
+        showToast(`Removed "${key} → ${previousFolder}"`, 'info', {
+            actionText: 'Undo',
+            onAction: () => {
+                storageCache[key] = previousFolder;
+                filterTimestamps[key] = previousTimestamp || Date.now();
+                storageCache[TIMESTAMPS_KEY] = filterTimestamps;
+                renderFilters();
+                persistSet({ [key]: previousFolder, [TIMESTAMPS_KEY]: filterTimestamps });
+            }
+        });
+    }
 }
 
 function editFilter(oldUrl, field, rawNewValue) {
@@ -617,6 +1051,7 @@ function editFilter(oldUrl, field, rawNewValue) {
     if (field === 'url') {
         const urlValidation = validateUrlInput(rawNewValue);
         if (!urlValidation.ok) {
+            showToast(urlValidation.error, 'error');
             renderFilters();
             return;
         }
@@ -628,9 +1063,10 @@ function editFilter(oldUrl, field, rawNewValue) {
         }
 
         const duplicateKey = Object.keys(storageCache).find(
-            k => !FILE_TYPE_KEYS.has(k) && k !== oldUrl && k.toLowerCase() === newUrl.toLowerCase()
+            k => !RESERVED_KEYS.has(k) && k !== oldUrl && k.toLowerCase() === newUrl.toLowerCase()
         );
         if (duplicateKey !== undefined) {
+            showToast(`A rule for "${duplicateKey}" already exists.`, 'error');
             renderFilters();
             return;
         }
@@ -641,14 +1077,15 @@ function editFilter(oldUrl, field, rawNewValue) {
         const timestamp = filterTimestamps[oldUrl] || Date.now();
         delete filterTimestamps[oldUrl];
         filterTimestamps[newUrl] = timestamp;
-        saveTimestamps();
+        storageCache[TIMESTAMPS_KEY] = filterTimestamps;
 
         renderFilters();
-        persistRemove(oldUrl);
-        persistSet({ [newUrl]: oldFolder });
+        persistRemove(oldUrl, false);
+        persistSet({ [newUrl]: oldFolder, [TIMESTAMPS_KEY]: filterTimestamps });
     } else {
         const folderValidation = validateFolderInput(rawNewValue);
         if (!folderValidation.ok) {
+            showToast(folderValidation.error, 'error');
             renderFilters();
             return;
         }
@@ -693,20 +1130,36 @@ function sortFilters(filters) {
 }
 
 function clearAllFilters() {
-    const filterKeys = Object.keys(storageCache).filter(key => !FILE_TYPE_KEYS.has(key));
+    const filterKeys = Object.keys(storageCache).filter(key => !RESERVED_KEYS.has(key));
     const filterCount = filterKeys.length;
     if (filterCount === 0) return;
 
     showConfirmModal(filterCount, () => {
+        const backupRules = {};
         for (const key of filterKeys) {
+            backupRules[key] = storageCache[key];
             delete storageCache[key];
         }
+        const backupTimestamps = { ...filterTimestamps };
+
         filterTimestamps = {};
-        saveTimestamps();
+        storageCache[TIMESTAMPS_KEY] = {};
         selectedFolder = '';
 
         renderFilters();
-        persistRemove(filterKeys);
+        persistRemove(filterKeys, false);
+        persistSet({ [TIMESTAMPS_KEY]: {} });
+
+        showToast(`Cleared ${filterCount} rule${filterCount === 1 ? '' : 's'}`, 'info', {
+            actionText: 'Undo',
+            onAction: () => {
+                Object.assign(storageCache, backupRules);
+                filterTimestamps = backupTimestamps;
+                storageCache[TIMESTAMPS_KEY] = filterTimestamps;
+                renderFilters();
+                persistSet({ ...backupRules, [TIMESTAMPS_KEY]: filterTimestamps });
+            }
+        });
     });
 }
 
@@ -723,22 +1176,14 @@ function renderFilters() {
 
     const filters = [];
     const folderCounts = {};
-    let timestampsModified = false;
 
     for (const key in storageCache) {
-        if (!FILE_TYPE_KEYS.has(key) && typeof storageCache[key] === 'string') {
+        if (!RESERVED_KEYS.has(key) && typeof storageCache[key] === 'string') {
             const folder = storageCache[key];
             filters.push({ url: key, folder });
             folderCounts[folder] = (folderCounts[folder] || 0) + 1;
-
-            if (filterTimestamps[key] === undefined) {
-                filterTimestamps[key] = 0;
-                timestampsModified = true;
-            }
         }
     }
-
-    if (timestampsModified) saveTimestamps();
 
     if (selectedFolder && !folderCounts[selectedFolder]) {
         selectedFolder = '';
@@ -991,7 +1436,8 @@ function saveFileTypeFilter(type, enabled) {
 }
 
 function exportSettings() {
-    const jsonData = JSON.stringify(storageCache, null, 2);
+    const exportData = getSyncableSettings(storageCache);
+    const jsonData = JSON.stringify(exportData, null, 2);
     const blob = new Blob([jsonData], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const downloadLink = document.createElement('a');
@@ -1004,13 +1450,17 @@ function exportSettings() {
 }
 
 function importSettings(file) {
-    if (!file) return;
+    if (!file) {
+        showToast('No file selected.', 'error');
+        return;
+    }
 
     const reader = new FileReader();
     reader.onload = (e) => {
         try {
             const settings = JSON.parse(e.target.result);
             if (typeof settings !== 'object' || Array.isArray(settings) || settings === null) {
+                showToast('Invalid settings file: expected a JSON object.', 'error');
                 return;
             }
 
@@ -1019,6 +1469,8 @@ function importSettings(file) {
             let validCount = 0;
 
             for (const [rawKey, rawValue] of Object.entries(settings)) {
+                if (INTERNAL_KEYS.has(rawKey)) continue;
+
                 if (FILE_TYPE_KEYS.has(rawKey)) {
                     if (typeof rawValue === 'boolean') {
                         validatedSettings[rawKey] = rawValue;
@@ -1043,29 +1495,46 @@ function importSettings(file) {
                 }
             }
 
-            if (validCount === 0) return;
+            if (validCount === 0) {
+                showToast('File contains no valid rules or filter settings.', 'error');
+                return;
+            }
 
-            storageCache = { ...validatedSettings };
             const now = Date.now();
-            filterTimestamps = {};
+            const nextTimestamps = {};
             let offset = 0;
             for (const key in validatedSettings) {
-                if (!FILE_TYPE_KEYS.has(key)) {
-                    filterTimestamps[key] = now - offset++;
+                if (!RESERVED_KEYS.has(key)) {
+                    nextTimestamps[key] = now - offset++;
                 }
             }
-            saveTimestamps();
+
+            const preservedInternal = { [TIMESTAMPS_KEY]: nextTimestamps };
+            if (typeof storageCache[SYNC_ENABLED_KEY] === 'boolean') {
+                preservedInternal[SYNC_ENABLED_KEY] = storageCache[SYNC_ENABLED_KEY];
+            }
+            if (typeof storageCache[SYNC_LAST_REV_KEY] === 'string') {
+                preservedInternal[SYNC_LAST_REV_KEY] = storageCache[SYNC_LAST_REV_KEY];
+            }
+
+            const nextStorage = { ...validatedSettings, ...preservedInternal };
+            storageCache = nextStorage;
+            filterTimestamps = nextTimestamps;
+
+            hideToast();
             currentPage = 1;
             renderFilters();
             updateFileTypeToggles();
 
             _pendingLocalWrites++;
             chrome.storage.local.clear(() => {
-                chrome.storage.local.set(validatedSettings, () => {
+                chrome.storage.local.set(nextStorage, () => {
                     setTimeout(() => { _pendingLocalWrites = Math.max(0, _pendingLocalWrites - 1); }, 30);
+                    scheduleSyncPush();
                 });
             });
         } catch (error) {
+            showToast('Could not parse JSON file. Make sure it is a valid Maid backup.', 'error');
             console.error('Import error:', error);
         }
     };
@@ -1085,7 +1554,6 @@ function initTheme() {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
-    loadTimestamps();
     initTheme();
 
     const sortSelect = document.getElementById('sort-select');
@@ -1094,13 +1562,14 @@ document.addEventListener('DOMContentLoaded', () => {
     const perPageSelect = document.getElementById('per-page-select');
     perPageSelect.value = itemsPerPage === 'all' ? 'all' : String(itemsPerPage);
 
-    // Single initial storage load -> populates storageCache and renders immediately
+    // Single initial storage load -> hydrates storageCache & timestamps and renders immediately
     chrome.storage.local.get(null, (storage) => {
         storageCache = storage ? { ...storage } : {};
+        hydrateTimestampsFromStorage();
         renderFilters();
         updateFileTypeToggles();
+        updateSyncStatusUI('ok');
 
-        // Pre-warm download history suggestions during idle time so first click on URL input is 0ms
         const scheduleIdle = window.requestIdleCallback || ((fn) => setTimeout(fn, 250));
         scheduleIdle(() => getPopularDownloadURLs(() => {}));
     });
@@ -1199,7 +1668,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         let count = 0;
         for (const key in storageCache) {
-            if (!FILE_TYPE_KEYS.has(key) && storageCache[key] === selectedFolder) {
+            if (!RESERVED_KEYS.has(key) && storageCache[key] === selectedFolder) {
                 count++;
             }
         }
@@ -1387,6 +1856,8 @@ document.addEventListener('DOMContentLoaded', () => {
             const file = files[0];
             if (file.type === 'application/json' || file.name.toLowerCase().endsWith('.json')) {
                 importSettings(file);
+            } else {
+                showToast('Please drop a .json backup file.', 'error');
             }
         }
     });
@@ -1410,6 +1881,15 @@ document.addEventListener('DOMContentLoaded', () => {
             advancedSettingsHeader.classList.add('is-open');
             advancedToggleBtn.classList.add('open');
             advancedToggleBtn.setAttribute('aria-expanded', 'true');
+        }
+    });
+
+    // Advanced Settings - Optional Browser Sync (disabled by default)
+    document.getElementById('browser-sync-toggle').addEventListener('change', (e) => {
+        if (e.target.checked) {
+            enableBrowserSync();
+        } else {
+            disableBrowserSync();
         }
     });
 
@@ -1462,13 +1942,15 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 
-    // Sync storageCache only when modified externally (e.g., another open options tab)
+    // Sync storageCache when modified externally (e.g., background sync pull from another PC or another tab)
     chrome.storage.onChanged.addListener((_, namespace) => {
         if (namespace === 'local' && _pendingLocalWrites === 0) {
             chrome.storage.local.get(null, (storage) => {
                 storageCache = storage ? { ...storage } : {};
+                hydrateTimestampsFromStorage();
                 renderFilters();
                 updateFileTypeToggles();
+                updateSyncStatusUI('ok');
             });
         }
     });

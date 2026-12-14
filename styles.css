@@ -1292,6 +1292,74 @@ body {
     margin: 0;
 }
 
+/* Toast Notifications (used only for errors and delete Undo) */
+.toast {
+    position: fixed;
+    top: 20px;
+    right: 20px;
+    padding: 14px 18px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow-lg);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(-8px);
+    transition: opacity 0.18s, transform 0.18s;
+    z-index: 2500;
+    max-width: 380px;
+    font-size: 13.5px;
+    color: var(--text-primary);
+}
+
+[data-theme="dark"] .toast {
+    background: var(--bg-tertiary);
+}
+
+.toast.show {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateY(0);
+}
+
+.toast-message {
+    flex: 1;
+    min-width: 0;
+    word-break: break-word;
+}
+
+.toast-action {
+    background: color-mix(in srgb, var(--accent-primary) 16%, transparent);
+    color: var(--accent-primary);
+    border: none;
+    border-radius: 6px;
+    padding: 5px 11px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 0.15s;
+}
+
+.toast-action:hover {
+    background: color-mix(in srgb, var(--accent-primary) 26%, transparent);
+}
+
+.toast.error {
+    border-left: 4px solid var(--danger);
+}
+
+.toast.warning {
+    border-left: 4px solid var(--warning);
+}
+
+.toast.info {
+    border-left: 4px solid var(--accent-primary);
+}
+
 /* Modal */
 .modal {
     position: fixed;
@@ -1488,6 +1556,13 @@ body {
     color: var(--text-tertiary);
 }
 
+.setting-header-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+}
+
 .setting-value {
     font-size: 13px;
     font-weight: 600;
@@ -1496,6 +1571,11 @@ body {
     padding: 2px 8px;
     border-radius: 12px;
     white-space: nowrap;
+}
+
+.setting-value.sync-error {
+    color: var(--danger);
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
 }
 
 .setting-description {
@@ -1557,6 +1637,39 @@ body {
 .setting-select:focus {
     border-color: var(--accent-primary);
     outline: none;
+}
+
+/* Footer */
+.footer {
+    margin-top: 32px;
+    padding-top: 20px;
+    border-top: 1px solid var(--border-color);
+}
+
+.footer-content {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 16px;
+}
+
+.footer-links {
+    display: flex;
+    justify-content: center;
+    gap: 20px;
+    flex-wrap: wrap;
+}
+
+.footer-links a {
+    font-size: 13px;
+    color: var(--text-secondary);
+    text-decoration: none;
+    transition: color 0.15s;
+}
+
+.footer-links a:hover {
+    color: var(--accent-primary);
 }
 
 /* Responsive */
