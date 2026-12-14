@@ -221,14 +221,25 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
 
     if (DEBUG) console.log('MAID: Download intercepted:', originalFilename, 'from', rawUrl, finalUrl);
 
-    // Never intercept extension-internal downloads (e.g., Maid's own "Export Settings" JSON)
+    // Workaround for Chromium downloads_api.cc:932 (CrBug 40706258 / 569240938):
+    // Calling bare suggest() sends conflict_action="" -> kNone in C++, which fails
+    // `(conflict_action != kUniquify)` and wipes out creator_suggested_filename_ from
+    // chrome.downloads.download({ url: 'blob:...', filename }) (reverting to a raw UUID).
+    // Passing an invalid relative path with conflictAction:'uniquify' makes Chromium clear
+    // our filename to "" while keeping kUniquify, so DeterminerCallback skips
+    // DetermineFilenameInternal and preserves the originating extension's filename intact.
+    const abstainFromFilenameOverride = () => {
+      suggest({ filename: '..', conflictAction: 'uniquify' });
+    };
+
     if (
       !originalFilename ||
+      item.byExtensionId ||
       rawUrl.startsWith('chrome-extension://') ||
       rawUrl.startsWith('blob:chrome-extension://')
     ) {
-      suggest();
-      return false;
+      abstainFromFilenameOverride();
+      return;
     }
 
     // Build candidate URLs (case-insensitive): check both initial URL and post-redirect finalUrl.
@@ -245,7 +256,7 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
     chrome.storage.local.get(null, (storage) => {
       try {
         if (chrome.runtime.lastError || !storage) {
-          suggest();
+          abstainFromFilenameOverride();
           return;
         }
 
@@ -284,7 +295,7 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
         }
 
         if (!targetFolder) {
-          suggest();
+          abstainFromFilenameOverride();
           return;
         }
 
@@ -293,14 +304,16 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
         suggest({ filename: finalFilename, conflictAction: 'uniquify' });
       } catch (innerErr) {
         if (DEBUG) console.error('MAID storage handler error:', innerErr);
-        suggest();
+        abstainFromFilenameOverride();
       }
     });
 
     return true;
   } catch (err) {
     if (DEBUG) console.error('MAID listener error:', err);
-    suggest();
+    try {
+      suggest({ filename: '..', conflictAction: 'uniquify' });
+    } catch (_) {}
     return false;
   }
 });
