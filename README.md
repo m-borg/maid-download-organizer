@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/Download_from-Chrome_Web_Store-4285F4?style=for-the-badge&logo=google-chrome&logoColor=white" alt="Download from Chrome Web Store">
 </a>
 <br>
-</br>
+<br>
 
 A lightweight Chrome extension that keeps your Downloads folder from becoming a dumpster fire. It automatically sorts incoming files into specific folders based on where you downloaded them from or what type of file they are.
 

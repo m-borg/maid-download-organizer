@@ -1,185 +1,60 @@
-# MAID V2 - URL Filtering Guide
+# Maid — URL Filtering Guide
 
 ## How URL Filtering Works
 
-### 🔍 **Simple Substring Matching**
+### Simple Substring Matching
 
-MAID V2 uses **simple text matching** to check if your filter appears anywhere in the download URL. This makes it very flexible and easy to use!
-
----
-
-## ✅ **What You Need to Know**
-
-### 1. **No Need for https:// or http://**
-Just enter the part of the URL you want to match:
-- ✅ `github.com`
-- ✅ `drive.google.com`
-- ✅ `dropbox.com`
-- ❌ ~~`https://github.com`~~ (works, but unnecessary)
-
-### 2. **One Filter = One URL Pattern**
-- You **cannot** enter multiple URLs in one field like `google.com, google.eu`
-- Instead, create **separate filters** for each:
-  - Filter 1: `google.com` → `Google/US`
-  - Filter 2: `google.eu` → `Google/EU`
-
-### 3. **Matching is Case-Sensitive**
-- `GitHub.com` ≠ `github.com`
-- Recommendation: Use lowercase for consistency
-
-### 4. **First Match Wins**
-- If a download URL matches multiple filters, **only the first one** is applied
-- Order matters! (You can reorder by using the sort dropdown)
+Maid checks whether your rule's URL pattern appears **anywhere** in the download URL (both before and after HTTP redirects). Matching is **case-insensitive**, fast, and predictable.
 
 ---
 
-## 📝 **Examples**
+## Key Rules
 
-### Example 1: GitHub Downloads
-**Filter:** `github.com`  
-**Folder:** `Development/GitHub`
+### 1. No `https://` Needed
+Enter just the domain or URL path you want to match:
+- `github.com`
+- `drive.google.com`
+- `/invoices/`
 
-**Matches:**
-- ✅ `https://github.com/user/repo/releases/download/v1.0/app.zip`
-- ✅ `https://raw.githubusercontent.com/user/repo/main/file.txt`
+### 2. Case-Insensitive Matching
+- `GitHub.com` and `github.com` match identically.
 
-### Example 2: Google Drive
-**Filter:** `drive.google.com`  
-**Folder:** `Cloud/GoogleDrive`
+### 3. Most Specific Match Wins
+- When a download URL matches multiple rules, the **longest (most specific) pattern** wins automatically (with alphabetical tie-breaking for equal-length patterns).
+- For example, `github.com/my-company` takes priority over `github.com`.
 
-**Matches:**
-- ✅ `https://drive.google.com/uc?export=download&id=123`
-- ✅ `https://doc-0a-drive.google.com/file.pdf`
-
-### Example 3: Specific Path Matching
-**Filter:** `/downloads/premium/`  
-**Folder:** `Premium/Downloads`
-
-**Matches:**
-- ✅ `https://example.com/downloads/premium/file.zip`
-- ❌ `https://example.com/downloads/free/file.zip`
-
-### Example 4: File Hosting Services
-**Filter:** `amazonaws.com`  
-**Folder:** `AWS/S3`
-
-**Matches:**
-- ✅ `https://bucket.s3.amazonaws.com/file.pdf`
-- ✅ `https://s3-us-west-2.amazonaws.com/bucket/file.zip`
+### 4. Nested Subfolders Supported
+- Use forward slashes in folder names (e.g., `Work/Invoices` or `Development/GitHub`) to sort downloads into nested folders inside your Chrome Downloads directory.
 
 ---
 
-## 💡 **Pro Tips**
-
-### Tip 1: Be Specific When Needed
-- 🟡 `google.com` - Matches Google Drive, Docs, Gmail attachments, etc.
-- 🟢 `drive.google.com` - Matches only Google Drive
-- 🟢 `docs.google.com/export` - Matches only exported Google Docs
-
-### Tip 2: Use Path Patterns
-You can match specific URL paths:
-- `/api/download/` - Matches API downloads
-- `/attachments/` - Matches email attachments
-- `/temp/` - Matches temporary files
-
-### Tip 3: Match CDN URLs
-Many files come from CDNs:
-- `cdn.example.com`
-- `cloudfront.net`
-- `fastly.net`
-
-### Tip 4: Test Your Filters
-1. Add a filter
-2. Download a test file from that site
-3. Check if it goes to the right folder
-4. Adjust the pattern if needed
-
----
-
-## 🚫 **Common Mistakes**
-
-### ❌ Multiple URLs in One Field
-**Don't do:** `github.com, gitlab.com`  
-**Instead:** Create two separate filters
-
-### ❌ Too Generic Patterns
-**Don't do:** `.com` (matches too many sites)  
-**Instead:** Be specific: `example.com`
-
-### ❌ Full URLs with Query Params
-**Don't do:** `https://example.com/file?id=123&token=abc`  
-**Instead:** `example.com/file` or just `example.com`
-
-### ❌ Forgetting Case Sensitivity
-**Don't do:** `GitHub.com` (won't match `github.com`)  
-**Instead:** Use lowercase consistently
-
----
-
-## 🎯 **Advanced Use Cases**
+## Examples
 
 ### Organizing by Project
 ```
 github.com/company/project1   →  Work/Project1
 github.com/company/project2   →  Work/Project2
-github.com/personal           →  Personal/Coding
+github.com                    →  Personal/Coding
 ```
 
-### Separating Development Environments
+### Cloud & File Hosting
 ```
-dev.example.com      →  Development/Staging
-staging.example.com  →  Development/Staging
-example.com/prod     →  Development/Production
+drive.google.com              →  Cloud/GoogleDrive
+docs.google.com/export        →  Cloud/GoogleDocs
+amazonaws.com                 →  Cloud/AWS
 ```
 
-### Organizing Course Materials
+### Specific Path Matching
 ```
-udemy.com            →  Education/Udemy
-coursera.org         →  Education/Coursera
-youtube.com/download →  Education/YouTube
+/downloads/invoices/          →  Finance/Invoices
+/attachments/                 →  Mail/Attachments
 ```
 
 ---
 
-## ❓ **FAQ**
+## Filter Priority (URL Rules vs. File Type Filters)
 
-**Q: Can I use wildcards like `*.github.com`?**  
-A: No, but you don't need to! Just use `github.com` and it will match all subdomains.
-
-**Q: Does it support regex patterns?**  
-A: No, it's simple substring matching. This makes it faster and easier to use.
-
-**Q: What if I want the same folder for multiple sites?**  
-A: Create multiple filters pointing to the same folder:
-- `github.com` → `Code`
-- `gitlab.com` → `Code`
-- `bitbucket.org` → `Code`
-
-**Q: Can I match file types in URL filters?**  
-A: Yes! For example: `.pdf` will match any URL containing `.pdf`  
-But file type filters are better for this purpose.
-
-**Q: Why isn't my filter working?**  
-A: Check these:
-1. Is the URL pattern correct? (check browser's download URL)
-2. Is another filter matching first? (check sort order)
-3. Is the pattern case-sensitive?
-
----
-
-## 🔄 **Filter Priority**
-
-When multiple conditions could apply:
-1. **URL filters are checked first** (in order)
-2. **File type filters are applied after**
-3. If a URL filter matches, that folder is used
-4. Then file type folders are added (e.g., `URLFolder/Images/`)
-
-**Example:**
-- URL filter: `github.com` → `Development`
-- File type filter: Images → `Images/`
-- **Result:** `Development/Images/screenshot.png`
-
----
-
-**Remember:** The extension checks if your filter text appears **anywhere** in the download URL. Keep it simple and specific! 🎯
+1. **Website (URL) rules run first** (most specific pattern wins).
+2. **File Type Filters run only if no Website rule matched.**
+   - This prevents unwanted double-nesting like `Images/GitHub/screenshot.png` — if `github.com → Development` matches, all files from GitHub go directly into `Development/`.
+   - Downloads from sites without a custom rule fall back to enabled File Type Filters (`Images`, `Videos`, `Documents`, `Music`, `Archives`, `Torrents`).

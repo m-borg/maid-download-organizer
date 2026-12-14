@@ -1,109 +1,27 @@
-# MAID V2 - Security Documentation
+# Maid — Security & Privacy Documentation
 
-## Security Audit Summary
+## Security Overview
 
-This extension has been audited for security vulnerabilities and implements industry-standard security practices.
+Maid is built on **Manifest V3** with minimal permissions and strict input validation.
 
-### ✅ Security Features Implemented
+### 1. Minimal Permissions
+Only two permissions are requested in `manifest.json`:
+- **`downloads`** — Required to organize incoming download paths via `chrome.downloads.onDeterminingFilename` and suggest frequently used domains from local download history on the Options page.
+- **`storage`** — Required to store your URL rules and file-type preferences locally in `chrome.storage.local`.
 
-#### 1. **XSS (Cross-Site Scripting) Protection**
-- All user input is sanitized using the `escapeHtml()` function before rendering
-- Template literals properly escape HTML entities: `&`, `<`, `>`, `"`, `'`
-- Uses `textContent` instead of `innerHTML` for dynamic content
-- No unsafe DOM manipulation methods used
+No `tabs`, `scripting`, or `<all_urls>` host permissions are requested, and Maid never injects content scripts into web pages.
 
-#### 2. **Content Security Policy (CSP)**
-- Strict CSP configured in manifest.json:
-  - `script-src 'self'` - Only scripts from the extension are allowed
-  - `object-src 'self'` - Only objects from the extension are allowed
-  - No inline scripts permitted
-  - No `eval()` or unsafe-eval allowed
+### 2. Content Security Policy & XSS Protection
+- Enforces `"script-src 'self'; object-src 'self'"` on extension pages.
+- Zero inline scripts or inline event handlers (`onclick`, `onerror`, etc.).
+- All user-supplied strings (URLs, folder names, search queries, toast messages) are rendered strictly via `.textContent` and DOM APIs — never via `.innerHTML`.
 
-#### 3. **Safe Data Storage**
-- Uses `chrome.storage.local` API (sandboxed per extension)
-- No sensitive data (passwords, tokens) stored
-- Only stores user preferences: URL patterns and folder names
-- No external data transmission
+### 3. Download Path Sanitization & Import Validation
+- Folder names are sanitized on input, on JSON import, and inside the background service worker to strip illegal filename characters and block relative path traversal (`.` / `..`) or leading/trailing slashes.
+- Reserved file-type keys (`images`, `videos`, `docs`, `music`, `arch`, `torrents`) are protected from rule collisions.
+- Imported JSON backups undergo schema and length validation before being saved to `chrome.storage.local`.
 
-#### 4. **Input Validation**
-- URL and folder name inputs are validated before storage
-- Empty values are rejected with error messages
-- Duplicate URL checks prevent conflicts
-- All inputs are trimmed and sanitized
-
-#### 5. **No Code Injection Vectors**
-- No use of `eval()`, `Function()` constructor, or `setTimeout/setInterval` with strings
-- No external script loading
-- No dynamic script generation
-- No postMessage to untrusted origins
-
-### 📋 Permissions Explanation
-
-#### Required Permissions:
-1. **`downloads`** - Required to intercept and modify download file paths
-2. **`storage`** - Required to save user filter preferences
-3. **`tabs`** - Required to open the options page when extension icon is clicked
-
-#### Host Permissions:
-- **`*://*/*`** (All URLs) - Required because:
-  - The extension needs to check download URLs against user-defined filters
-  - Chrome's downloads API requires host permissions to access download URL information
-  - Without this, the extension cannot determine where files are being downloaded from
-  - This permission does NOT inject content scripts or access page content
-  - It's only used for reading download metadata
-
-### 🔒 Privacy Guarantees
-
-1. **No Data Collection**: Extension does not collect, store, or transmit any user data
-2. **No Analytics**: No tracking, analytics, or telemetry code
-3. **No External Requests**: Extension does not make any external HTTP requests
-4. **Local Only**: All data stays on the user's device in chrome.storage.local
-5. **No Third-Party Code**: No external libraries or dependencies
-
-### 🛡️ Security Best Practices Followed
-
-- [x] Manifest V3 compliance (latest security standards)
-- [x] Minimal required permissions
-- [x] Content Security Policy enabled
-- [x] Input sanitization on all user data
-- [x] No inline event handlers
-- [x] No external resources loaded
-- [x] No eval or code generation
-- [x] Safe DOM manipulation only
-- [x] Clear security documentation
-
-### 🔄 Regular Security Maintenance
-
-To maintain security:
-1. Keep extension updated with latest Chrome security standards
-2. Review code for new vulnerabilities regularly
-3. Monitor Chrome Web Store security requirements
-4. Update CSP if new security standards emerge
-5. Audit dependencies (currently: none)
-
-### 📝 Security Incident Response
-
-If a security issue is discovered:
-1. Report via email: aidandj@gmail.com
-2. Issue will be triaged within 24 hours
-3. Critical issues will be patched immediately
-4. Users will be notified of security updates via Chrome Web Store
-
-### ✅ Chrome Web Store Compliance
-
-This extension complies with all Chrome Web Store security requirements:
-- ✅ Manifest V3
-- ✅ Proper permissions declarations
-- ✅ No obfuscated code
-- ✅ CSP implemented
-- ✅ No remote code execution
-- ✅ Clear privacy policy
-- ✅ Single purpose (download organization)
-- ✅ No malicious behavior
-- ✅ User consent for all functionality
-
----
-
-**Last Security Audit:** October 10, 2025
-**Audited By:** Development Team
-**Next Review:** Before each major release
+### 4. Privacy
+- **No Tracking or Analytics:** Maid collects zero telemetry or personal data.
+- **Local Storage Only:** Rules and settings stay locally on your machine unless you explicitly export a JSON backup.
+- **Favicons on Options Page:** When viewing the Options page, valid domain names fetch 32px site icons from Google's public favicon endpoint (`www.google.com/s2/favicons`); path-only patterns use a built-in local SVG icon with no network request.
