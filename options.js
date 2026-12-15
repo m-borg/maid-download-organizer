@@ -212,7 +212,7 @@ function getSyncableSettings(source) {
             }
         } else if (typeof source[key] === 'string' && key.trim() !== '') {
             const folder = sanitizeFolderPath(source[key]);
-            if (folder) clean[key] = folder;
+            if (folder) clean[key.trim()] = folder;
         }
     }
     return clean;
@@ -484,6 +484,9 @@ function disableBrowserSync() {
     persistSet({ [SYNC_ENABLED_KEY]: false }, false);
 }
 
+// Reserved Windows device names rejected by Chromium's IsSafePortableRelativePath on ALL OSes
+const RESERVED_WINDOWS_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
 /**
  * Normalize and sanitize a relative folder path for Chrome downloads.
  */
@@ -492,13 +495,15 @@ function sanitizeFolderPath(rawFolder) {
     return rawFolder
         .replace(/\\/g, '/')
         .split('/')
-        .map(segment =>
-            segment
+        .map(segment => {
+            const cleaned = segment
                 .replace(/[<>:"|?*\x00-\x1f]/g, '')
                 .trim()
-                .replace(/\.+$/g, '')
-                .trim()
-        )
+                .replace(/^\.+|\.+$/g, '')
+                .trim();
+            if (!cleaned) return '';
+            return RESERVED_WINDOWS_NAME_RE.test(cleaned) ? `${cleaned}_` : cleaned;
+        })
         .filter(segment => segment.length > 0 && segment !== '.' && segment !== '..')
         .join('/');
 }
@@ -513,6 +518,12 @@ function validateFolderInput(rawFolder) {
     const rawSegments = rawFolder.replace(/\\/g, '/').split('/');
     if (rawSegments.some(s => s.trim() === '..' || s.trim() === '.')) {
         return { ok: false, folder: '', error: 'Folder path cannot contain "." or "..".' };
+    }
+    if (rawSegments.some(s => s.trim().startsWith('.'))) {
+        return { ok: false, folder: '', error: 'Folder names cannot start with a dot (".").' };
+    }
+    if (rawSegments.some(s => RESERVED_WINDOWS_NAME_RE.test(s.trim()))) {
+        return { ok: false, folder: '', error: 'That folder name is reserved by Chrome (e.g., CON, AUX, NUL, PRN).' };
     }
     const clean = sanitizeFolderPath(rawFolder);
     if (!clean) {

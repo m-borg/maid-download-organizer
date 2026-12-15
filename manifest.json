@@ -1,7 +1,7 @@
 {
    "manifest_version": 3,
    "name": "Maid - Download Organizer",
-   "version": "1.2.1",
+   "version": "1.2.2",
    "minimum_chrome_version": "88",
    "description": "A neat and clean way to organize your downloads into folders based on website URLs and file types.",
    "background": {

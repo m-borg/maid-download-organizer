@@ -16,6 +16,12 @@ const RESERVED_KEYS = new Set([...FILE_TYPE_KEYS, ...INTERNAL_KEYS]);
 const SYNC_META_KEY = 'maid_sync_meta';
 const SYNC_CHUNK_PREFIX = 'maid_sync_';
 
+// Reserved Windows device names rejected by Chromium's IsSafePortableRelativePath on ALL OSes
+const RESERVED_WINDOWS_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
+// Local loopback URLs used by companion-app downloader extensions (e.g. VDH Companion, yt-dlp bridges)
+const EXTENSION_LOOPBACK_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i;
+
 // File-type extension matchers (checked only when no URL rule matched)
 const FILE_TYPE_RULES = [
   {
@@ -26,12 +32,12 @@ const FILE_TYPE_RULES = [
   {
     key: 'images',
     folder: 'Images',
-    regex: /\.(jpe?g|png|gif|bmp|webp|svg|avif|heic|heif|ico|tiff?)$/i
+    regex: /\.(jpe?g|jfif|png|gif|bmp|webp|svg|avif|heic|heif|ico|tiff?)$/i
   },
   {
     key: 'videos',
     folder: 'Videos',
-    regex: /\.(mp4|mkv|mov|webm|avi|m4v|wmv|flv)$/i
+    regex: /\.(mp4|mkv|mov|webm|avi|m4v|wmv|flv|ogv|3gp)$/i
   },
   {
     key: 'music',
@@ -59,13 +65,15 @@ function sanitizeFolderPath(rawFolder) {
   return rawFolder
     .replace(/\\/g, '/')
     .split('/')
-    .map(segment =>
-      segment
+    .map(segment => {
+      const cleaned = segment
         .replace(/[<>:"|?*\x00-\x1f]/g, '')
         .trim()
-        .replace(/\.+$/g, '')
-        .trim()
-    )
+        .replace(/^\.+|\.+$/g, '')
+        .trim();
+      if (!cleaned) return '';
+      return RESERVED_WINDOWS_NAME_RE.test(cleaned) ? `${cleaned}_` : cleaned;
+    })
     .filter(segment => segment.length > 0 && segment !== '.' && segment !== '..')
     .join('/');
 }
@@ -232,24 +240,47 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
       suggest({ filename: '..', conflictAction: 'uniquify' });
     };
 
+    // Skip extension-internal, extension-blob/data/filesystem, and extension loopback-relay
+    // downloads (e.g., Video DownloadHelper blobs/companion, Save Image as Type canvas exports,
+    // SingleFile, Maid's own settings export), where item.filename is a synthetic UUID/token
+    // and the originating extension supplied the real filename.
+    // Do NOT skip normal http(s) downloads triggered by helper extensions (e.g.,
+    // "Download Image from Context Menu", batch image savers) so Maid's rules still apply.
+    const lowerRawUrl = rawUrl.toLowerCase();
+    const isExtensionOwnedUrl =
+      lowerRawUrl.startsWith('chrome-extension://') ||
+      lowerRawUrl.startsWith('blob:chrome-extension://') ||
+      lowerRawUrl.startsWith('filesystem:chrome-extension://');
+    const isExtensionSyntheticOrLoopback =
+      Boolean(item.byExtensionId) && (
+        lowerRawUrl.startsWith('blob:') ||
+        lowerRawUrl.startsWith('data:') ||
+        lowerRawUrl.startsWith('filesystem:') ||
+        EXTENSION_LOOPBACK_RE.test(lowerRawUrl)
+      );
+
     if (
       !originalFilename ||
-      item.byExtensionId ||
-      rawUrl.startsWith('chrome-extension://') ||
-      rawUrl.startsWith('blob:chrome-extension://')
+      (item.byExtensionId && chrome.runtime && item.byExtensionId === chrome.runtime.id) ||
+      isExtensionOwnedUrl ||
+      isExtensionSyntheticOrLoopback
     ) {
       abstainFromFilenameOverride();
       return;
     }
 
     // Build candidate URLs (case-insensitive): check both initial URL and post-redirect finalUrl.
-    // For blob:/data: downloads, also consider item.referrer if present.
+    // For browser-initiated blob:/data:/filesystem: downloads, also consider item.referrer if present.
     const candidates = [];
-    if (rawUrl) candidates.push(rawUrl.toLowerCase());
-    if (finalUrl && finalUrl.toLowerCase() !== rawUrl.toLowerCase()) {
-      candidates.push(finalUrl.toLowerCase());
+    if (lowerRawUrl) candidates.push(lowerRawUrl);
+    const lowerFinalUrl = finalUrl.toLowerCase();
+    if (lowerFinalUrl && lowerFinalUrl !== lowerRawUrl) {
+      candidates.push(lowerFinalUrl);
     }
-    if ((rawUrl.startsWith('blob:') || rawUrl.startsWith('data:')) && item.referrer) {
+    if (
+      (lowerRawUrl.startsWith('blob:') || lowerRawUrl.startsWith('data:') || lowerRawUrl.startsWith('filesystem:')) &&
+      item.referrer
+    ) {
       candidates.push(item.referrer.toLowerCase());
     }
 
@@ -270,8 +301,11 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
         let targetFolder = '';
 
         for (const key of urlRuleKeys) {
-          const needle = key.toLowerCase();
-          if (candidates.some(url => url.includes(needle))) {
+          let needle = key.trim().toLowerCase();
+          if (needle.startsWith('*.') && needle.length > 2) {
+            needle = needle.slice(2);
+          }
+          if (needle && candidates.some(url => url.includes(needle))) {
             const cleanFolder = sanitizeFolderPath(storage[key]);
             if (cleanFolder) {
               if (DEBUG) console.log('URL match found:', key, '->', cleanFolder);
@@ -299,7 +333,15 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
           return;
         }
 
-        const finalFilename = `${targetFolder}/${originalFilename}`;
+        const cleanOriginal = originalFilename.replace(/^[\\/]+/, '');
+        if (!cleanOriginal) {
+          abstainFromFilenameOverride();
+          return;
+        }
+
+        const finalFilename = cleanOriginal.toLowerCase().startsWith(`${targetFolder.toLowerCase()}/`)
+          ? cleanOriginal
+          : `${targetFolder}/${cleanOriginal}`;
         if (DEBUG) console.log('Final filename:', finalFilename);
         suggest({ filename: finalFilename, conflictAction: 'uniquify' });
       } catch (innerErr) {
